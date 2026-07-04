@@ -1,0 +1,26 @@
+[project]
+name = "dephealth-mcp"
+version = "0.1.0"
+description = "Dependency security & health auditing for AI agents — no account, no API key. Powered by OSV.dev and deps.dev."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=3.4.2",
+    "httpx>=0.28.1",
+]
+
+[project.scripts]
+dephealth-mcp = "dephealth_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.11.14,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
