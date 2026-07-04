@@ -81,6 +81,21 @@ async def test_check_package_latest_is_not_avoid():
     assert check.verdict in ("ok", "caution")
 
 
+async def test_check_package_dedupes_records_sharing_a_cve():
+    # OSV has both a GHSA and a PYSEC record for PyYAML's CVE-2020-14343;
+    # the report must carry it once, with the better-scored record.
+    async with Client(mcp) as client:
+        result = await client.call_tool(
+            "check_package",
+            {"ecosystem": "PyPI", "name": "pyyaml", "version": "5.3.1"},
+        )
+    check = result.data
+    cves = [v.cve for v in check.vulnerabilities if v.cve]
+    assert len(cves) == len(set(cves))
+    match = next(v for v in check.vulnerabilities if v.cve == "CVE-2020-14343")
+    assert match.severity == "CRITICAL"
+
+
 async def test_ecosystems_resource():
     async with Client(mcp) as client:
         contents = await client.read_resource("dephealth://ecosystems")

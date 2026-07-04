@@ -74,15 +74,28 @@ class CheckResult(BaseModel):
 
 
 def _sorted_vulns(
-    ids: list[str], records: dict[str, dict[str, Any]], ecosystem: str, name: str
+    ids: list[str],
+    records: dict[str, dict[str, Any]],
+    ecosystem: str,
+    name: str,
+    current: str | None,
 ) -> list[Vulnerability]:
     summaries = [
-        Vulnerability(**osv.summarize_vuln(records[i], ecosystem, name))
+        Vulnerability(**osv.summarize_vuln(records[i], ecosystem, name, current))
         for i in ids
         if i in records
     ]
-    summaries.sort(key=lambda v: osv.severity_rank(v.severity))
-    return summaries
+    # OSV often carries multiple records (GHSA + PYSEC/...) for one CVE;
+    # keep the best-scored record per CVE so agents don't see duplicates.
+    best: dict[str, Vulnerability] = {}
+    for v in summaries:
+        key = v.cve or v.id
+        prev = best.get(key)
+        if prev is None or osv.severity_rank(v.severity) < osv.severity_rank(prev.severity):
+            best[key] = v
+    deduped = list(best.values())
+    deduped.sort(key=lambda v: osv.severity_rank(v.severity))
+    return deduped
 
 
 @mcp.tool
@@ -115,14 +128,14 @@ async def audit_project(
     for dep, ids in zip(pinned, id_lists):
         if not ids:
             continue
-        vulns = _sorted_vulns(ids, records, dep.ecosystem, dep.name)
+        vulns = _sorted_vulns(ids, records, dep.ecosystem, dep.name, dep.version)
         vulnerable.append(
             VulnerablePackage(
                 ecosystem=dep.ecosystem,
                 name=dep.name,
                 version=dep.version,
                 version_is_range_floor=dep.approximate,
-                vulnerability_count=len(ids),
+                vulnerability_count=len(vulns),
                 vulnerabilities=vulns[:_MAX_VULNS_PER_PACKAGE],
             )
         )
@@ -179,7 +192,7 @@ async def check_package(
         records = await osv.fetch_vulns(client, set(ids))
         version_info = await depsdev.get_version(client, ecosystem, name, version)
 
-    vulns = _sorted_vulns(ids, records, ecosystem, name)
+    vulns = _sorted_vulns(ids, records, ecosystem, name, version)
 
     reasons: list[str] = []
     verdict: Literal["ok", "caution", "avoid"] = "ok"

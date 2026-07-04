@@ -8,6 +8,7 @@ concurrency to stay polite toward the free API.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 import httpx
@@ -31,7 +32,22 @@ def _extract_severity(vuln: dict[str, Any]) -> str:
     return "UNKNOWN"
 
 
-def _extract_fixed(vuln: dict[str, Any], ecosystem: str, name: str) -> str | None:
+def _version_key(version: str) -> tuple[int, ...]:
+    """Lenient cross-ecosystem ordering key: leading numeric components."""
+    parts = re.findall(r"\d+", version.split("-", 1)[0].split("+", 1)[0])
+    return tuple(int(p) for p in parts) or (0,)
+
+
+def _extract_fixed(
+    vuln: dict[str, Any], ecosystem: str, name: str, current: str | None
+) -> str | None:
+    """Pick the upgrade target among a record's fixed versions.
+
+    Advisories often carry one fixed version per release branch (e.g.
+    Django 2.2.28 / 3.2.13 / 4.0.4); the right target is the lowest fix
+    above the installed version, not the first one listed.
+    """
+    fixed: list[str] = []
     for affected in vuln.get("affected", []):
         pkg = affected.get("package", {})
         if pkg.get("ecosystem") != ecosystem or pkg.get("name") != name:
@@ -39,11 +55,19 @@ def _extract_fixed(vuln: dict[str, Any], ecosystem: str, name: str) -> str | Non
         for rng in affected.get("ranges", []):
             for event in rng.get("events", []):
                 if "fixed" in event:
-                    return event["fixed"]
-    return None
+                    fixed.append(event["fixed"])
+    if not fixed:
+        return None
+    if current:
+        ahead = [f for f in fixed if _version_key(f) > _version_key(current)]
+        if ahead:
+            return min(ahead, key=_version_key)
+    return max(fixed, key=_version_key)
 
 
-def summarize_vuln(vuln: dict[str, Any], ecosystem: str, name: str) -> dict[str, Any]:
+def summarize_vuln(
+    vuln: dict[str, Any], ecosystem: str, name: str, current: str | None = None
+) -> dict[str, Any]:
     """Boil a full OSV record down to the fields an agent needs."""
     aliases = vuln.get("aliases", [])
     cve = next((a for a in aliases if a.startswith("CVE-")), None)
@@ -52,7 +76,7 @@ def summarize_vuln(vuln: dict[str, Any], ecosystem: str, name: str) -> dict[str,
         "cve": cve,
         "severity": _extract_severity(vuln),
         "summary": (vuln.get("summary") or vuln.get("details", ""))[:200],
-        "fixed_in": _extract_fixed(vuln, ecosystem, name),
+        "fixed_in": _extract_fixed(vuln, ecosystem, name, current),
     }
 
 
