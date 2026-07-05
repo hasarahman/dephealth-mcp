@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,13 +72,43 @@ def _parse_package_json(path: Path) -> list[Dependency]:
 
 
 _REQ_LINE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*([<>=~!].*)?$")
+_REQ_INCLUDE = re.compile(r"^(?:-r|--requirement(?:[=\s]|$))")
 
 
-def _parse_requirements_txt(path: Path) -> list[Dependency]:
+def _include_target(line: str) -> str | None:
+    """Resolve the file a pip ``-r`` / ``--requirement`` line includes.
+
+    pip shlex-parses requirement lines, so the path may be the next token,
+    glued on with ``=``, or attached to the short flag (``-rfoo``).
+    """
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        return None
+    head = tokens[0]
+    if head in ("-r", "--requirement"):
+        return tokens[1] if len(tokens) > 1 else None
+    if "=" in head:
+        return head.split("=", 1)[1] or None
+    return head[2:] or None
+
+
+def _parse_requirements_txt(path: Path, _seen: set[Path] | None = None) -> list[Dependency]:
+    seen = _seen if _seen is not None else set()
+    if not path.is_file() or path.resolve() in seen:
+        return []  # missing file or an -r include cycle
+    seen.add(path.resolve())
     deps: list[Dependency] = []
     for raw in path.read_text().splitlines():
         line = raw.split("#", 1)[0].strip()
-        if not line or line.startswith(("-", "--")):
+        if not line:
+            continue
+        if _REQ_INCLUDE.match(line):  # -r base.txt pulls in a sibling file
+            target = _include_target(line)
+            if target:
+                deps.extend(_parse_requirements_txt(path.parent / target, seen))
+            continue
+        if line.startswith("-"):
             continue
         m = _REQ_LINE.match(line)
         if not m:
@@ -107,6 +138,27 @@ def _parse_pyproject_toml(path: Path) -> list[Dependency]:
         rest = m.group(3).split(";", 1)[0]  # drop environment markers
         version, approx = _floor_of_spec(rest.split(",", 1)[0]) if rest else (None, False)
         deps.append(Dependency("PyPI", name, version, approx, path.name))
+
+    # Poetry ([tool.poetry.dependencies]) predates PEP 621 and keys deps by
+    # name, like Cargo; the "python" entry is the interpreter, not a package.
+    poetry = data.get("tool", {}).get("poetry", {})
+    sections = [poetry.get("dependencies", {}), poetry.get("dev-dependencies", {})]
+    sections += [g.get("dependencies", {}) for g in poetry.get("group", {}).values()]
+    for section in sections:
+        for name, spec in section.items():
+            if name.lower() == "python":
+                continue
+            # spec is a string, an inline table, or a list of tables
+            # (multi-constraint deps); reduce each form to a version string.
+            for constraint in spec if isinstance(spec, list) else [spec]:
+                if isinstance(constraint, dict):
+                    constraint = constraint.get("version")
+                if not isinstance(constraint, str):
+                    continue
+                version, approx = _floor_of_spec(constraint)
+                deps.append(
+                    Dependency("PyPI", _normalize_pypi(name), version, approx, path.name)
+                )
     return deps
 
 
