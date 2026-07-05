@@ -8,6 +8,7 @@ concurrency to stay polite toward the free API.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from typing import Any
 
@@ -25,11 +26,68 @@ def severity_rank(severity: str) -> int:
     return _SEVERITY_ORDER.get(severity.upper(), 4)
 
 
+# CVSS v3.x base-score metric weights (FIRST CVSS v3.1 specification).
+_CVSS3 = {
+    "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20},
+    "AC": {"L": 0.77, "H": 0.44},
+    "UI": {"N": 0.85, "R": 0.62},
+    "C": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "I": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "A": {"H": 0.56, "L": 0.22, "N": 0.0},
+}
+_CVSS3_PR = {  # privileges-required weight depends on scope
+    "U": {"N": 0.85, "L": 0.62, "H": 0.27},
+    "C": {"N": 0.85, "L": 0.68, "H": 0.50},
+}
+
+
+def _cvss3_score(vector: str) -> float | None:
+    """CVSS v3.x base score from a vector string, or None if unparseable."""
+    m = dict(p.split(":", 1) for p in vector.split("/") if ":" in p)
+    try:
+        scope = m["S"]
+        av, ac, ui = _CVSS3["AV"][m["AV"]], _CVSS3["AC"][m["AC"]], _CVSS3["UI"][m["UI"]]
+        pr = _CVSS3_PR[scope][m["PR"]]
+        c, i, a = _CVSS3["C"][m["C"]], _CVSS3["I"][m["I"]], _CVSS3["A"][m["A"]]
+    except KeyError:
+        return None
+    iss = 1 - (1 - c) * (1 - i) * (1 - a)
+    impact = 6.42 * iss if scope == "U" else 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    total = impact + exploitability
+    raw = min(total if scope == "U" else 1.08 * total, 10)
+    scaled = math.floor(raw * 100000 + 0.5)
+    if scaled % 10000 == 0:  # CVSS roundup: round up to one decimal place
+        return scaled / 100000
+    return (scaled // 10000 + 1) / 10
+
+
+def _cvss_band(score: float) -> str:
+    if score >= 9.0:
+        return "CRITICAL"
+    if score >= 7.0:
+        return "HIGH"
+    if score >= 4.0:
+        return "MODERATE"
+    return "LOW"
+
+
 def _extract_severity(vuln: dict[str, Any]) -> str:
     db = vuln.get("database_specific") or {}
     if isinstance(db.get("severity"), str):
         return db["severity"].upper()
-    return "UNKNOWN"
+    # No GitHub-style band: derive one from OSV's standard severity array,
+    # which non-GitHub sources (PYSEC, ...) populate with a CVSS vector only.
+    best = None
+    for entry in vuln.get("severity") or []:
+        if str(entry.get("type", "")).startswith("CVSS_V3"):
+            score = _cvss3_score(entry.get("score", ""))
+            # a 0.0 ("no impact") vector carries no usable band; skip it
+            if score and (best is None or score > best):
+                best = score
+    return _cvss_band(best) if best is not None else "UNKNOWN"
 
 
 def _version_key(version: str) -> tuple[int, ...]:
